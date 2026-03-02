@@ -1,0 +1,108 @@
+import csv
+import os
+import smtplib
+import time
+import logging
+from email.message import EmailMessage
+from typing import List, Dict
+
+# Configure logging
+logging.basicConfig(
+    filename='send_email.log',
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+)
+
+def load_recipients(csv_path: str) -> List[Dict[str, str]]:
+    """Read recipient data from a CSV file.
+
+    The CSV should have a header row including at least "name" and "email".
+    Additional columns may be used for personalization.
+    """
+    recipients = []
+    with open(csv_path, newline='', encoding='utf-8') as csvfile:
+        reader = csv.DictReader(csvfile)
+        for row in reader:
+            recipients.append(row)
+    return recipients
+
+def create_message(sender: str, recipient: Dict[str, str], subject_template: str, body_template: str, attachments: List[str] = None) -> EmailMessage:
+    """Create an EmailMessage object for a single recipient.
+
+    subject_template and body_template may contain format placeholders for
+    any keys that appear in the recipient dictionary (e.g. {name}).
+    """
+    msg = EmailMessage()
+    to_address = recipient.get('email')
+    msg['From'] = sender
+    msg['To'] = to_address
+    msg['Subject'] = subject_template.format(**recipient)
+
+    body = body_template.format(**recipient)
+    msg.set_content(body)
+
+    # Attach files if provided
+    attachments = attachments or []
+    for path in attachments:
+        if not os.path.isfile(path):
+            logging.warning('Attachment not found: %s', path)
+            continue
+        with open(path, 'rb') as f:
+            data = f.read()
+            maintype, _, subtype = ("application", "/", "octet-stream")
+            # use guess based on extension if desired; for brevity, we attach generically
+            msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=os.path.basename(path))
+    return msg
+
+def send_with_retry(smtp: smtplib.SMTP, msg: EmailMessage, max_attempts: int = 3, delay: int = 5) -> bool:
+    """Attempt to send an email message retrying on failure.
+
+    Returns True if the send succeeded and False otherwise.
+    """
+    for attempt in range(1, max_attempts + 1):
+        try:
+            smtp.send_message(msg)
+            return True
+        except Exception as e:
+            logging.error('Attempt %d: failed to send to %s (%s)', attempt, msg['To'], e)
+            if attempt < max_attempts:
+                time.sleep(delay)
+    return False
+
+def main():
+    # --- configuration ---
+    # environment variables are used to avoid hardcoding credentials
+    smtp_server = os.environ.get('SMTP_SERVER', 'smtp.gmail.com')
+    smtp_port = int(os.environ.get('SMTP_PORT', '587'))
+    sender_email = os.environ.get('SENDER_EMAIL')
+    # For Gmail use an App Password; store it in an env var called SMTP_PASSWORD
+    smtp_password = os.environ.get('SMTP_PASSWORD')
+
+    if not sender_email or not smtp_password:
+        raise RuntimeError('Please set SENDER_EMAIL and SMTP_PASSWORD environment variables')
+
+    recipients_csv = os.environ.get('RECIPIENTS_CSV', 'recipients.csv')
+    subject_template = os.environ.get('SUBJECT_TEMPLATE', 'Report for {name}')
+    body_template = os.environ.get('BODY_TEMPLATE', 'Hello {name},\n\nPlease find the attached report.\n\nRegards,\nTeam')
+
+    attachments = []
+    # comma-separated list of attachments from environment variable
+    if os.environ.get('ATTACHMENTS'):
+        attachments = [a.strip() for a in os.environ['ATTACHMENTS'].split(',') if a.strip()]
+
+    recipients = load_recipients(recipients_csv)
+
+    with smtplib.SMTP(smtp_server, smtp_port) as smtp:
+        smtp.ehlo()
+        smtp.starttls()
+        smtp.ehlo()
+        smtp.login(sender_email, smtp_password)
+
+        for recipient in recipients:
+            msg = create_message(sender_email, recipient, subject_template, body_template, attachments)
+            success = send_with_retry(smtp, msg)
+            status = 'OK' if success else 'FAIL'
+            logging.info('Send %s to %s', status, recipient.get('email'))
+
+if __name__ == '__main__':
+    main()
